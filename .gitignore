@@ -1,0 +1,25 @@
+# Downloaded official snapshot (~37 GB), fetched by scripts/setup.ps1
+/apus-reflex4/
+
+# Local build environment: venv, pinned llama.cpp source, static build, logs
+/.build/
+
+# Local archive of experiments, derived models and old docs
+/.scratch/
+
+# Runtime logs
+/logs/
+
+# Model weights
+*.gguf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

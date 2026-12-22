@@ -1,0 +1,5 @@
+# Keep sources in LF in the repository on all platforms.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gguf binary
