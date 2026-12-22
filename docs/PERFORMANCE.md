@@ -25,9 +25,10 @@
 | vision --depth 1（常驻视觉塔，原分辨率） | v01→A（0.997）、v02→B（0.981） | 首轮 22.6 / 18.8 s；热态 10.4 / 15.1 s（§6） |
 | vision --depth 1 + `--vision-max-side 512` | v01→A（0.997）、v02→B（0.981） | 首轮 17.3 / 19.4 s；热态 6.0 / 15.5 s（§6） |
 | vision --depth 1 + `--vision-max-side 256` | v01→A（0.991）、v02→B（0.988） | 首轮 11.3 / 17.5 s；热态 3.9 / 13.4 s |
+| vision --depth 1 + `--vision-gpu`（CUDA 构建，优先） | v01→A、v02→B | 塔初始化约 16 s 一次性；稳态 encode 0.68 / 1.27 s（整题仍以 CPU 解码器为主，§7） |
 | vision --depth 1 + `--vision-gpu`（Vulkan 构建） | v01→A、v02→B | 首轮 21.5 / 17.6 s；热态 8.2 / 13.9 s（§6） |
 
-**结论：最佳配置 = Q4_K_M + 静态 CPU 构建 + 常驻 serve + 12 线程**，比官方逐题新进程快 7–9 倍，且输出逐位一致。多步会话与图像题进一步受益于前缀状态快照（§8）与常驻视觉进程（§6）；快照与冷启动全量 prefill 逐位一致（按 batch 对齐），视觉塔在 Vulkan 构建下默认放到 GPU（§7，非逐位一致）。
+**结论：最佳配置 = Q4_K_M + 静态 CPU 构建 + 常驻 serve + 12 线程**，比官方逐题新进程快 7–9 倍，且输出逐位一致。多步会话与图像题进一步受益于前缀状态快照（§8）与常驻视觉进程（§6）；快照与冷启动全量 prefill 逐位一致（按 batch 对齐），视觉塔在存在 CUDA/Vulkan 构建时默认放到 GPU（优先 CUDA，§7，非逐位一致）。
 
 ## 2. 时间分解
 
@@ -97,7 +98,7 @@
 
 ## 6. 视觉题耗时拆分与常驻视觉
 
-Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve` 的 op 5）：进程启动时可选传入 `mmproj`，首次图像请求懒加载 `mtmd` 视觉塔并常驻，后续帧复用同一个塔，不再为每题另起子进程。下表的原分辨率/512/256 是离线 `apus_fast.py` 的显式档位；`apus_daemon.py` 默认已启用「每帧 360 图像 token + 宽 ≤1280、高 ≤720」归一化，并在存在 Vulkan 构建时默认把视觉塔放到 GPU（见本节末尾与 §7）。
+Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve` 的 op 5）：进程启动时可选传入 `mmproj`，首次图像请求懒加载 `mtmd` 视觉塔并常驻，后续帧复用同一个塔，不再为每题另起子进程。下表的原分辨率/512/256 是离线 `apus_fast.py` 的显式档位；`apus_daemon.py` 默认已启用「每帧 360 图像 token + 宽 ≤1280、高 ≤720」归一化，并在存在 CUDA/Vulkan 构建时默认把视觉塔放到 GPU（优先 CUDA，见本节末尾与 §7）。
 
 `APUS_VISION_TIMING=1` 时 server 日志会拆分输出 `tokenize / encode（mtmd_batch_encode）/ llm（文本 + 图像 token 的 LLM prefill）`。热态实测（同进程内重复请求）：
 
@@ -111,7 +112,7 @@ Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve
 - 总耗时的大头是 **CPU LLM prefill**（图像 token 360/576 个，约 15–17 ms/token，加上问题/选项/模板的文本 token）；视觉塔热态 encode 在 CPU 上只有 2.5–3.1 s，放到 GPU 后 0.36–1.0 s。
 - **首轮 vs 热态**：进程内首次视觉请求还要懒加载视觉塔（约 3–4 s，取决于页缓存）、触发首次 LLM prefill 的缺页，并可能（首次运行）编译 Vulkan shader。原分辨率下首轮：CPU 22.6 / 18.8 s（v01 / v02），GPU 21.5 / 17.6 s；512 档首轮：CPU 17.3 / 19.4 s，GPU 19.7 / 19.0 s。热态指同进程内再次请求的稳态值（±10–20% 波动）。
 - 常驻视觉进程相比官方逐题新进程（旧子进程回退 28.5 / 24.3 s）省去子进程的模型/overlay/context 加载和视觉塔重复初始化。
-- GPU 视觉塔需要 `scripts/build.ps1 -Vulkan` 构建的 `cpp_vision_t_vk.exe`（daemon 会自动优先使用并默认开 `--vision-gpu`；离线 CLI 需显式加 `--vision-gpu`）；解码器仍固定在 CPU 上（与 CPU 构建的文本输出逐位一致），详见 §7。GPU 视觉塔与 CPU 视觉塔**不是逐位一致**（F16 矩阵乘顺序不同）：v01 的 T1 概率 0.99744 → 0.99648、v02 0.98126 → 0.96736，选择不变（A / B）；官方只有 2 道视觉例题，按近似结果看待。
+- GPU 视觉塔需要 `scripts/build.ps1 -Cuda`（优先）或 `-Vulkan` 构建，产物 `cpp_vision_t_cuda.exe` / `cpp_vision_t_vk.exe`（daemon 按 CUDA → Vulkan → CPU 自动选用并默认开 `--vision-gpu`；离线 CLI 需显式加 `--vision-gpu` 与 `--exe`）；解码器仍固定在 CPU 上（Vulkan 构建的文本输出与 CPU 构建逐位一致；CUDA 构建用 MSVC 编译，文本概率与 MinGW 静态版不逐位一致，详见 §7）。GPU 视觉塔与 CPU 视觉塔**不是逐位一致**（F16 矩阵乘顺序不同）：Vulkan v01 的 T1 概率 0.99744 → 0.99648、v02 0.98126 → 0.96736，CUDA v01 0.9978、v02 0.9799，选择不变（A / B）；官方只有 2 道视觉例题，按近似结果看待。
 
 ### daemon 默认视觉归一化（1 帧 / 360 图像 token / 宽 ≤1280、高 ≤720 / GPU 优先）
 
@@ -152,7 +153,7 @@ Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve
 - 离线 `apus_fast.py` 默认 0 保持官方像素流程（可用 `--vision-image-tokens` / `--vision-max-width` / `--vision-max-height` / `--vision-max-side` 任一显式启用缩放）；`apus_daemon.py` 默认按上面 360 token / ≤1280×720 归一化，`--vision-max-side` 是在此之上的额外上限（默认 0）。降帧不可行（官方视觉输入只允许 1 帧或 6 帧）。
 - 注意官方 `runtime/cpp.py` 对非 serve 的视觉请求有 4096 token 上限，与 `--n-ctx` 无关；serve 的 op 5 不受此限。
 
-## 7. GPU / Vulkan / CUDA（LLM offload 不推荐；视觉塔默认 GPU，可回退 CPU）
+## 7. GPU / Vulkan / CUDA（LLM offload 不推荐：Vulkan/CUDA 均已实测；视觉塔默认 GPU，可回退 CPU）
 
 **Vulkan 部分 offload（已实测，结论：不做）**
 
@@ -162,25 +163,55 @@ Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve
 - Q3R 12 层真实 token（`NGL=12`≈6 GB）：加载+1tok 9.47 s（另一次 22.1 s）vs CPU 1.73–1.77 s；118 tok 3366/1509 vs 3264/1815 ms；203 tok 3099/2726 vs 3431/3136 ms；460 tok 6374/5682 vs 7098/7014 ms（热页仅快 13–19%；新长度需现场编译管线，合成 400-token 首次 15.9 s）。
 - 原因：显存只放得下 12/41 层，CPU 侧仍剩约 27 GiB > 可用内存，页缓存依旧抖动；权重留 RAM 经 PCIe x8（有效 ~10–14 GB/s）喂 GPU 远慢于双通道 DDR5（~90 GB/s）；MoE 128-token batch 激活几乎全部专家（≈28 GiB），每批光搬运就 ~2 s+；瓶颈是缺页而非算力。
 
-**CUDA 预估（未实测；用 Vulkan 同类测量作佐证）**
+**CUDA 实测（CUDA 13.5 + 8 GB 级独显 sm_89，同一 llama.cpp pin）**
+
+环境与构建：CUDA Toolkit 13.5（nvcc 13.5.79）+ MSVC 2022 + Ninja，在 `.build/build-cuda` 以 `GGML_CUDA=ON`、`CMAKE_CUDA_ARCHITECTURES=native`（本机解析为 sm_89）编译静态库，并用 MSVC 链接 `native/cpp_vision_serve.cpp`（已接入为 `scripts/build.ps1 -Cuda`，产物 `.build/build-cuda/bin/cpp_vision_t_cuda.exe`；脚本自动把 `cudart64_*`、`cublas64_*`、`cublasLt64_*` DLL 复制到 exe 同目录）。显卡可用显存约 7.1 GB。下表为同场对照（12 线程、热页缓存；离线 `apus_fast.py` 全量 prefill）；解码器 offload 几行来自带实验开关 `APUS_LLM_GPU_LAYERS` / `APUS_LLM_CPU_TENSORS` 的实验产物，该开关不进仓库，只用于得出“解码器保持 CPU”的结论。
+
+- 文本题（解码器固定 CPU，仅换成 CUDA 构建）：smoke depth 1 → A，概率 0.9865 / 0.0135，与 CPU 静态版（0.9820 / 0.0180）不逐位一致（MSVC 与 MinGW 生成的 CPU 后端代码不同）；同一 118-token prompt 连跑 4 次热态 2.43–2.55 s/次（CPU 静态版同场 1.77–2.26 s，机器状态波动明显）。观察：CUDA 构建进程 `model_loaded` 多次为 10–25 s，而 CPU/Vulkan 版同场 0.4–0.5 s（推测含 CUDA 初始化/模块加载，未单独隔离；33 GiB 模型 / 31 GB 内存下页缓存也可能有影响）。
+- 视觉塔（depth 1，`APUS_VISION_TIMING=1`）：
+
+| 视觉塔 | `tower_init` | v01 encode（1 帧） | v02 encode（6 帧） | 选择 |
+|---|---|---|---|---|
+| CPU（静态版） | 2.7 s | 2.69 s | 3.59 s | v01→A、v02→B |
+| Vulkan（`-Vulkan` 构建） | 3.8–4.0 s | 0.81–1.10 s | 1.34 s | v01→A、v02→B |
+| CUDA | 16.5–16.8 s | 0.68 s | 1.27 s | v01→A、v02→B |
+
+  CUDA 塔每次请求的 encode 比 Vulkan 快 0.07–0.4 s（v01 1 帧 0.68 vs 0.81–1.10 s；v02 6 帧 1.27 vs 1.34 s），但进程内首次 `tower_init` 慢约 12.5 s（约 16.5 s vs 3.8–4.0 s）；整题耗时仍以 CPU 解码器 prefill 为主（同场 llm 12–23 s），塔的节省只占整题约 1–2%。由于加载是一次性的、稳态 encode 最快，正式接入后 daemon 默认优先使用 CUDA 构建（`vision_build:"cuda"`），没有 CUDA 构建再退回 Vulkan，最后回退 CPU。视觉题概率与 CPU/Vulkan 不逐位一致（v01 0.9978 / 0.9975 / 0.9980；v02 0.9774 / 0.9679 / 0.9799），选择一致。
+- 解码器 offload（8 GB 显存，depth 1 文本 / depth 3 文本；smoke = 118-token 同一 prompt 连跑 4 次取后 3 次；quick = 8 题 depth 3 除首题外的 7 道合计，避免把模型加载算进去）：
+
+| 配置 | CUDA 模型缓冲 | smoke 热态（x3） | quick 后 7 题合计 | 正确性 |
+|---|---|---|---|---|
+| CPU 静态（现默认） | 0 | 1.77–2.26 s | 19.4–19.8 s | 8/8，逐位基线 |
+| CUDA 构建，解码器 CPU | 0 | 2.43–2.55 s | — | 选 A；概率偏差约 0.45 pp |
+| CUDA 按层 offload NGL=12（11 层 + output） | 5933 MiB | 2.09–2.39 s | — | 选 A；图切分 52 段，无收益 |
+| CUDA 混合：非专家 + output 在 GPU，末 8 层专家在 GPU，其余 32 层专家与 PLE 留在 CPU（mmap） | 5416 MiB | 1.26–1.93 s | 24.5–26.9 s | quick depth 3 8/8（选择一致；概率漂移最大约 4 pp（q01/q08），其余 ≤~1 pp） |
+| 同上但末 10 层专家在 GPU | 6346 MiB | 1.73–1.98 s | — | 逼近 7.1 GB 可用显存，反而更慢 |
+
+  只把非专家 + output（1564 MiB）放上 GPU 时 smoke 热态 1.52–1.81 s；再加末 8 层专家后 1.26–1.93 s。紧挨着的成对复测里 CPU 静态 1.77–1.80 s、混合 1.66–1.93 s，差异落在机器波动内——同一短 prompt 也没有稳定加速；而 quick 的不同长度新 prompt（130–203 token，多 batch）稳定慢约 25–40%（19.4–19.8 s → 24.5–26.9 s），首个请求还要额外承担 15–25 s 模型加载与 CUDA 初始化。
+- 原因：Q4_K_M 33.07 GiB 远大于 8 GB 显存，能常驻的只有 dense 1.14 + output/token_embd 0.66 + 至多约 8 层专家（约 4 GB）；每层仍要在 GPU（attention/SSM/shared）与 CPU（路由专家）之间切换（图切分 52–120 段），且 128-token 批次几乎激活全部 256 个专家，瓶颈是主机内存/页缓存带宽而非算力。**8 GB 级显卡上 CUDA 解码器不带来稳定收益，默认保持 CPU 解码器；视觉塔默认 GPU（优先 CUDA 构建，其次 Vulkan，再回退 CPU）**；CUDA 只在大显存（≥24–32 GB）时有意义，下表仍为按权重构成与带宽的估算。
 
 Q4_K_M 33.07 GiB 构成：PLE 13.11 / exps 18.16 / dense 1.14 / output 0.39 / token_embd 0.27 GiB；每 token 活跃权重 ≈ dense 1.14 + top-8/256 专家 0.57 ≈ **1.70 GiB**（Q3R ≈ 1.86 GiB）。按活跃权重 1.70 GiB/token ÷ 17 ms ≈ 105 GB/s 折算，已与双通道 DDR5 理论带宽（~90 GB/s）同量级——CPU 侧基本是带宽墙。
 
+**大显存预估（未实测）**
+
 | 显存 | 可驻留 | 预期单题（现 2.2–3.0 s） | 说明 |
 |---|---|---|---|
-| 8 GB | ~6 GiB：11 层+output | 1.8–2.7 s（+10–25%） | 仅 ~18% 权重上卡；Vulkan 12 层实测 +10–19% 佐证；冷缺页/磁盘不变；启动多 5–10 s；不省内存 → 不值得 |
+| 8 GB | ~6 GiB：11 层+output | 1.8–2.7 s（+10–25%） | 已实测（CUDA）：无稳定收益，quick 反而更慢，不推荐 |
 | 16 GB | PLE(Q4_0 10.7)+dense+output ≈ 12.3 GiB（Q3A） | ~1.3–2.3 s（1.3–2×） | 专家仍在 CPU，跨层调度 |
 | 24 GB | Q3A/Q3R 还差 1.5–3.5 GiB 放不全 | 1.0–1.8 s（1.5–3×） | 3090/4090 带宽 ~0.9–1.0 TB/s |
 | 32 GB（~1.8 TB/s 消费级卡） | Q3R/Q3A/Q3_K_S 全量 | 0.6–1.2 s（2–4×） | 理想屋顶线 1.9 GiB/token ÷ 1.5 TB/s ≈ 1.3 ms/token（偏乐观）；启动读 28 GiB≈6 s 后磁盘=0；省 ~28 GiB 内存页缓存 |
 | 48 GB+ | Q4_K_M 33 GiB 全量 | 0.5–1.0 s（3–5×） | 固定开销（决策头 0.06–0.24 s + 调度/overlay）成下限 |
 
-**视觉塔上 GPU（可选，已验证）**
+**视觉塔上 GPU（`-Cuda` 优先，`-Vulkan` 备选，可回退 CPU）**
 
-- 构建：`pwsh -File scripts\build.ps1 -Vulkan`（需要 Vulkan SDK；cmake 打开 `GGML_VULKAN=ON`，链接 `ggml-vulkan` + 运行时 shader 编译库 `shaderc` + `vulkan-1`），产物 `.build/build-vulkan/bin/cpp_vision_t_vk.exe`（28.7 MB；CPU 版 13.4 MB）；`-SkipLibs` 只重编 exe。
-- 运行：`cpp_vision_t_vk.exe` 配合 `--vision-gpu`（底层设 `APUS_VISION_GPU=1`）。`mtmd` 自动选择第一个 GPU 类型 Vulkan 设备（独显优先，集成显卡属 IGPU 类型会被跳过），无需额外环境变量；CPU 版 exe 忽略该开关（mtmd 自动回退 CPU）。`apus_daemon.py` 的 `--vision-gpu` 默认开启，且 `--exe` 未指定时若存在 Vulkan 构建会自动选用 `cpp_vision_t_vk.exe`（不存在则回退 CPU 版并在 `/health` 中 `vision_gpu:false, vision_build:"cpu"`）；`apus_fast.py` 仍需显式加 `--vision-gpu` 与 `--exe`。
-- 只加速视觉塔：`mmproj` 塔（899 MB F16）常驻显存；解码器始终钉在 CPU（`params.devices` 仅 CPU + `n_gpu_layers=0` + `op_offload=false`），Vulkan 构建跑文本题与 CPU 构建输出逐位一致（smoke depth 1 概率 0.98196363 / 0.01803637；quick depth 3 的 8 行 JSON 输出逐字节一致、8/8），仅进程启动多约 0.5 s。
-- 收益（depth 1，12 线程，热态）：视觉塔 encode v01 2.47 → 0.36 s、v02 3.12 → 1.01 s；整题 10.4 → 8.2 s（v01，−21%）、15.1 → 13.9 s（v02，−8%）；512 档 6.0 → 5.5 s / 15.5 → 14.1 s。首轮请求因懒加载塔（0.8–3.8 s）与冷页，耗时与 CPU 相近（21.5 / 17.6 s）；最首次运行时（Vulkan shader 管线尚未缓存）首个视觉请求最慢观测到 op5 29.5 s，之后进程首请求稳定在 19–21 s（推测与运行时 shader 编译/驱动缓存有关，未单独隔离）。
-- 代价与限制：视觉塔输出与 CPU 塔不逐位一致（选择一致：v01→A、v02→B；T1 概率差 0.001–0.014，官方仅 2 道视觉例题）；显存占用约 0.9 GB + 计算缓冲，CPU 侧少占约 0.9 GB 页缓存；需要 Vulkan SDK 且 exe 更大。默认构建仍是纯 CPU 版（`build.ps1` 不加 `-Vulkan` 时 daemon 自动回退 CPU 视觉塔）。
+- 选择顺序：`apus_daemon.py` 的 `--vision-gpu` 默认开启，`--exe` 未指定时按 `.build/build-cuda/bin/cpp_vision_t_cuda.exe` → `.build/build-vulkan/bin/cpp_vision_t_vk.exe` → `.build/build-static/bin/cpp_vision_t.exe` 选用第一个存在的构建；`/health` 的 `vision_build` 为 `cuda` / `vulkan` / `cpu`，只有 CPU 构建时 `vision_gpu:false`。离线 `apus_fast.py` 仍需显式加 `--vision-gpu` 与 `--exe`。
+- 构建（CUDA，优先）：`pwsh -File scripts\build.ps1 -Cuda`（需要 CUDA Toolkit + Visual Studio C++ 生成工具 + Ninja；自动从 `CUDA_PATH` / 默认安装目录、`vswhere` 与 VS 自带 Ninja 查找，可用 `-CudaPath` / `-CudaArch` 覆盖，`-CudaArch` 默认 `native`、本机解析为 sm_89）。脚本在 `.build/build-cuda` 以 `GGML_CUDA=ON`、`GGML_VULKAN=OFF` 配置并用 Ninja 构建 `mtmd` 静态库（日志 `.build/build-libs-cuda.log`），再用 MSVC `cl /MD` 链接生成 `.build/build-cuda/bin/cpp_vision_t_cuda.exe`（72.2 MB；日志 `.build/build-serve-cuda.log`），并把 `cudart64_*`、`cublas64_*`、`cublasLt64_*` 运行库 DLL 复制到 exe 同目录；`-SkipLibs` 只重链 exe。首次全量编译 ggml-cuda 的 232 个 `.cu` 文件较久（20+ 分钟），之后为增量。
+- 构建（Vulkan，备选）：`pwsh -File scripts\build.ps1 -Vulkan`（需要 Vulkan SDK；cmake 打开 `GGML_VULKAN=ON`，链接 `ggml-vulkan` + 运行时 shader 编译库 `shaderc` + `vulkan-1`），产物 `.build/build-vulkan/bin/cpp_vision_t_vk.exe`（28.7 MB；CPU 版 13.4 MB）；`-SkipLibs` 只重编 exe。
+- 运行：`cpp_vision_t_cuda.exe` 或 `cpp_vision_t_vk.exe` 配合 `--vision-gpu`（底层设 `APUS_VISION_GPU=1`）。`mtmd` 自动选择 GPU 设备（CUDA 或第一个 GPU 类型 Vulkan 设备，独显优先），无需额外环境变量；CPU 版 exe 忽略该开关（mtmd 自动回退 CPU）。
+- 只加速视觉塔：`mmproj` 塔（899 MB F16）常驻显存；解码器始终钉在 CPU（`params.devices` 仅 CPU + `n_gpu_layers=0` + `op_offload=false`，CUDA 构建日志同为 `offloaded 0/41 layers to GPU`）。Vulkan 构建跑文本题与 CPU 构建输出逐位一致（smoke depth 1 概率 0.98196363 / 0.01803637；quick depth 3 的 8 行 JSON 输出逐字节一致、8/8），仅进程启动多约 0.5 s；CUDA 构建用 MSVC + CUDA 工具链编译，文本概率与 MinGW 静态版不逐位一致（smoke depth 1：0.9865 / 0.0135 vs 0.9820 / 0.0180），且进程 `model_loaded` 观察到 10–25 s（推测含 CUDA 初始化/模块加载，未单独隔离；属一次性加载开销）。
+- Vulkan 收益（depth 1，12 线程，热态）：视觉塔 encode v01 2.47 → 0.36 s、v02 3.12 → 1.01 s；整题 10.4 → 8.2 s（v01，−21%）、15.1 → 13.9 s（v02，−8%）；512 档 6.0 → 5.5 s / 15.5 → 14.1 s。首轮请求因懒加载塔（0.8–3.8 s）与冷页，耗时与 CPU 相近（21.5 / 17.6 s）；最首次运行时（Vulkan shader 管线尚未缓存）首个视觉请求最慢观测到 op5 29.5 s，之后进程首请求稳定在 19–21 s（推测与运行时 shader 编译/驱动缓存有关，未单独隔离）。
+- CUDA 收益与代价：稳态 encode v01 0.68 s / v02 1.27 s（同场 Vulkan 0.81–1.10 / 1.34 s，CPU 2.69 / 3.59 s）；进程内首次 `tower_init` 约 16 s（一次性，Vulkan 3.8–4.0 s、CPU 2.7 s）。整题仍以 CPU 解码器 prefill 为主，塔的收益主要是稳态 encode 更快、为更快显卡留余量。
+- 代价与限制：视觉塔输出与 CPU 塔不逐位一致（选择一致：v01→A、v02→B；Vulkan T1 概率差 0.001–0.014，CUDA v01 0.9978 / v02 0.9799，官方仅 2 道视觉例题）；显存占用约 0.9 GB + 计算缓冲，CPU 侧少占约 0.9 GB 页缓存；CUDA 构建需要 CUDA Toolkit + MSVC + Ninja，Vulkan 构建需要 Vulkan SDK。默认构建（`build.ps1` 不加 `-Cuda` / `-Vulkan`）仍是纯 CPU 版，daemon 自动回退 CPU 视觉塔。
 
 
 ## 8. 多步会话：前缀状态快照（已实现）

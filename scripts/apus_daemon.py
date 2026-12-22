@@ -109,9 +109,10 @@ class Engine:
     def __init__(self, args):
         self.args = args
         exe = Path(args.exe) if args.exe is not None else af.default_exe(
-            prefer_vulkan=bool(args.vision_gpu))
-        # A GPU vision tower needs the Vulkan build; a CPU build silently uses CPU.
-        self.vision_gpu = bool(args.vision_gpu) and af.is_vulkan_exe(exe)
+            prefer_gpu=bool(args.vision_gpu))
+        # A GPU vision tower needs a CUDA or Vulkan build; a CPU build silently uses CPU.
+        self.vision_gpu = bool(args.vision_gpu) and af.is_gpu_exe(exe)
+        self.vision_build = af.vision_backend(exe)
         self.exe = exe
         log = Path(args.server_log) if args.server_log else af.ROOT / ".build" / "apus_daemon_server.log"
         mmproj = Path(args.mmproj) if args.mmproj else None
@@ -397,7 +398,7 @@ class Engine:
                 "vision_max_height": self.args.vision_max_height,
                 "vision_frames": self.args.vision_frames,
                 "vision_exe": Path(self.exe).name,
-                "vision_build": "vulkan" if af.is_vulkan_exe(self.exe) else "cpu",
+                "vision_build": self.vision_build,
                 "sessions": [s.summary() for s in self.sessions.values()],
             }
 
@@ -477,7 +478,7 @@ def main(argv=None) -> int:
     p.add_argument("--threads", type=int, default=12)
     p.add_argument("--gguf", type=Path, default=af.DEFAULT_GGUF)
     p.add_argument("--exe", type=Path, default=None,
-                   help="serve executable; default prefers the Vulkan build when GPU vision is on, else the CPU build")
+                   help="serve executable; default prefers a CUDA build, then the Vulkan build, when GPU vision is on, else the CPU build")
     p.add_argument("--n-ctx", type=int, default=4096,
                    help="context window in tokens (256..65536); raise for long game states")
     p.add_argument("--depth", type=int, choices=(1, 2, 3), default=3)
@@ -495,7 +496,7 @@ def main(argv=None) -> int:
     p.add_argument("--vision-frames", type=int, choices=(1, 6), default=af.DEFAULT_VISION_FRAMES,
                    help="max frames accepted per image decision (default 1; 6 enables six-frame clips)")
     p.add_argument("--vision-gpu", action=argparse.BooleanOptionalAction, default=True,
-                   help="run the vision tower on the GPU when a Vulkan build is used (default on)")
+                   help="run the vision tower on the GPU when a CUDA/Vulkan build is used (default on)")
     p.add_argument("--prefix-cache", action=argparse.BooleanOptionalAction, default=True,
                    help="keep a per-session prefix state snapshot for multi-step prompts")
     p.add_argument("--prefix-min", type=int, default=32,
@@ -519,7 +520,7 @@ def main(argv=None) -> int:
     print(json.dumps({"listening": f"http://{args.host}:{args.port}", "startup_s": round(time.perf_counter() - t0, 2),
                       "gguf": Path(args.gguf).name, "threads": args.threads, "depth": args.depth,
                       "n_ctx": args.n_ctx, "vision_gpu": bool(engine.vision_gpu),
-                      "vision_exe": Path(engine.exe).name,
+                      "vision_exe": Path(engine.exe).name, "vision_build": engine.vision_build,
                       "vision_image_tokens": args.vision_image_tokens,
                       "vision_max_width": args.vision_max_width,
                       "vision_max_height": args.vision_max_height,

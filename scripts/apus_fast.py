@@ -39,6 +39,7 @@ LIMIT = 4096
 IMAGE_TOKEN = 248056
 DEFAULT_EXE = ROOT / ".build" / "build-static" / "bin" / "cpp_vision_t.exe"
 DEFAULT_VULKAN_EXE = ROOT / ".build" / "build-vulkan" / "bin" / "cpp_vision_t_vk.exe"
+DEFAULT_CUDA_EXE = ROOT / ".build" / "build-cuda" / "bin" / "cpp_vision_t_cuda.exe"
 DEFAULT_GGUF = UPSTREAM / "APUS-Reflex4-Q4_K_M.gguf"
 DEFAULT_MMPROJ = UPSTREAM / "mmproj-Reflex4-F16.gguf"
 PROJECTIONS = RUNTIME / "apus.safetensors"
@@ -56,17 +57,44 @@ DEFAULT_VISION_FRAMES = 1
 VISION_CACHE_KEEP = 256
 
 
-def default_exe(*, prefer_vulkan: bool = False) -> Path:
-    """Return the serve binary: the Vulkan build when asked and present."""
-    if prefer_vulkan and DEFAULT_VULKAN_EXE.is_file():
-        return DEFAULT_VULKAN_EXE
+def default_exe(*, prefer_vulkan: bool = False, prefer_gpu: bool = False) -> Path:
+    """Return the serve binary.
+
+    With prefer_gpu (or legacy prefer_vulkan), pick the first available GPU
+    vision build: CUDA, then Vulkan; otherwise the CPU build.
+    """
+    if prefer_gpu or prefer_vulkan:
+        for candidate in (DEFAULT_CUDA_EXE, DEFAULT_VULKAN_EXE):
+            if candidate.is_file():
+                return candidate
     return DEFAULT_EXE
 
 
-def is_vulkan_exe(exe: Path) -> bool:
-    """True for a Vulkan-enabled serve build (GPU vision tower capable)."""
+def vision_backend(exe: Path) -> str:
+    """Classify a serve binary: 'cuda', 'vulkan', or 'cpu' (GPU tower capable or not)."""
     path = Path(exe)
-    return path.stem.casefold().endswith("_vk") or "vulkan" in str(path.parent).casefold()
+    stem = path.stem.casefold()
+    parent = str(path.parent).casefold()
+    if stem.endswith("_cuda") or "build-cuda" in parent:
+        return "cuda"
+    if stem.endswith("_vk") or "vulkan" in parent:
+        return "vulkan"
+    return "cpu"
+
+
+def is_gpu_exe(exe: Path) -> bool:
+    """True for a CUDA or Vulkan serve build (GPU vision tower capable)."""
+    return vision_backend(exe) != "cpu"
+
+
+def is_vulkan_exe(exe: Path) -> bool:
+    """True for a Vulkan-enabled serve build (kept for compatibility)."""
+    return vision_backend(exe) == "vulkan"
+
+
+def is_cuda_exe(exe: Path) -> bool:
+    """True for a CUDA-enabled serve build."""
+    return vision_backend(exe) == "cuda"
 
 
 class HiddenServer:
@@ -599,7 +627,7 @@ def main(argv=None) -> int:
         s.add_argument("--vision-max-height", type=int, default=0,
                        help="cap frame height in pixels; 0 disables")
         s.add_argument("--vision-gpu", action="store_true",
-                       help="run the vision tower on the GPU (needs the Vulkan build)")
+                       help="run the vision tower on the GPU (needs the CUDA or Vulkan build)")
         s.add_argument("--server-log", type=Path, default=None)
         s.add_argument("--timing", action="store_true")
     args = p.parse_args(argv)

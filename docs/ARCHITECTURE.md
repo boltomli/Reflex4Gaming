@@ -7,7 +7,7 @@
 1. **决策与执行解耦**：模型只在「值得想一下」的时刻被调用（选项菜单出现、场景切换、卡住、目标变化、低频 tick）；按键/鼠标/寻路等实时操作由客户端的本地脚本层完成，不经过模型。
 2. **短 prompt 快路径 + 长上下文慢路径**：默认每请求清空上下文后全量 prefill（多步会话可用 batch 对齐的前缀快照复用，见 §4.4），所以高频决策的 `state` 必须短（几百 token）；大上下文（`--n-ctx` 加大）只留给异步的「深思/规划」。
 3. **会话记忆放在服务端**：客户端只上报零散观察（事件/事实），服务端维护 digest（已确认事实与计划）+ recent（最近事件环形缓冲）并组装 state，客户端不必每次重传整段历史。
-4. **单模型串行**：只有一个模型实例（解码器固定在 CPU，视觉塔优先用 GPU、无 Vulkan 构建时回退 CPU），所有请求在服务端排队（RLock），客户端超时/重试/退避，不做并发压测式调用。
+4. **单模型串行**：只有一个模型实例（解码器固定在 CPU，视觉塔优先用 GPU：CUDA 构建 → Vulkan 构建 → 回退 CPU），所有请求在服务端排队（RLock），客户端超时/重试/退避，不做并发压测式调用。
 5. **失败可降级**：daemon 掉线/超时/返回非法选项时，客户端退回本地脚本策略并继续游戏；停滞守卫检测「做了但没进展」时注入反思事件再问模型。
 
 ## 2. 组件图
@@ -36,7 +36,7 @@
                                         │  Q4_K_M + mmap + 12 线程 + n_ctx   │
                                         │  前缀快照 slot + 常驻视觉塔（可选 mmproj）│
                                         └───────────────────────────────────┘
-                        (图像题，低频) 客户端截帧 → daemon 归一化（默认 1 帧 / 360 图像 token / ≤1280×720）→ 同一 serve 进程 op 5（缓存视觉塔；GPU 优先：Vulkan 构建存在时默认启用，否则 CPU）
+                        (图像题，低频) 客户端截帧 → daemon 归一化（默认 1 帧 / 360 图像 token / ≤1280×720）→ 同一 serve 进程 op 5（缓存视觉塔；GPU 优先：有 CUDA 构建用 CUDA，其次 Vulkan，否则 CPU）
 ```
 
 | 组件 | 职责 | 不做什么 |
@@ -46,7 +46,7 @@
 | `StallGuard` | 连续无进展/重复选择检测，触发反思事件或重置 | 不自己改选项 |
 | `StepLog` | 每步 JSONL（问题/选项/选择/概率/耗时/进度） | 不参与决策 |
 | `apus_daemon` | 会话记忆、state 组装、排队、HTTP 接口、warmup、会话前缀快照槽位 | 不做游戏逻辑 |
-| `HiddenServer`（serve 常驻） | 持有模型、权重页缓存、上下文、前缀快照与可选视觉塔（CPU 或 Vulkan 构建的 GPU 塔），批处理 prefill | 默认全量 prefill；快照只在 batch 对齐位置保存/恢复；解码器始终在 CPU |
+| `HiddenServer`（serve 常驻） | 持有模型、权重页缓存、上下文、前缀快照与可选视觉塔（CPU，或 CUDA/Vulkan 构建的 GPU 塔），批处理 prefill | 默认全量 prefill；快照只在 batch 对齐位置保存/恢复；解码器始终在 CPU |
 | `DecisionRuntime`（官方 `runtime/`） | 官方 schema 校验、特征化、融合决策头打分 | 不生成文本 |
 
 ## 3. 协议（本地 HTTP，JSON）
@@ -70,7 +70,7 @@
 
 - **帧数由客户端请求决定**：客户端通过 `frame_b64`（1 帧）或 `frames_b64`（1 或 6 帧）内联发帧，或用路径 `frames`；官方 schema 只接受 1 帧或 6 帧，不能内联与路径混用。服务端 `--vision-frames`（默认 1）限制每个请求的最大帧数，超限返回 400 并提示启动时加 `--vision-frames 6`；客户端在发请求前读取 `/health.vision_frames`，不匹配时打印提示并优雅结束。
 - **图像 token 与尺寸由服务端决定**：官方预处理器把 32×32 像素网格计为 1 个图像 token（最小 `shortest_edge=65536` 像素，最大 `longest_edge=16777216` 像素）。daemon 默认 `--vision-image-tokens 360`、`--vision-max-width 1280`、`--vision-max-height 720`（`--vision-max-side` 为额外上限，默认 0），按 token 预算与宽高上限等比缩放、32 像素对齐，直接生成官方处理器最终网格（处理器不再二次缩放）；帧按「内容哈希 + 尺寸参数」缓存到 `.build/vision_frames/`，保留最近 256 张。不同输入尺寸的默认输出（宽×高 / 图像 token）示例：1920×1080 → 800×448 / 350，1280×720 → 800×448 / 350，1024×768 → 704×512 / 352，768×480 → 768×480 / 360，640×480 → 640×480 / 300，384×256 → 384×256 / 96。
-- **GPU 由服务端决定**：daemon `--vision-gpu` 默认开启（`--no-vision-gpu` 关闭）；`--exe` 未指定时自动优先 Vulkan 构建 `cpp_vision_t_vk.exe`，不存在则回退 CPU 版 `cpp_vision_t.exe`。`/health` 的 `vision_gpu` 只在实际使用 Vulkan exe 时为 true，`vision_build` 为 `vulkan`/`cpu`；解码器始终固定在 CPU。客户端只发送窗口原始截图的 PNG/JPEG base64，不缩放；离线 `apus_fast.py` 默认保持原像素 + CPU，需显式传尺寸/GPU 参数。
+- **GPU 由服务端决定**：daemon `--vision-gpu` 默认开启（`--no-vision-gpu` 关闭）；`--exe` 未指定时按 CUDA 构建 `cpp_vision_t_cuda.exe` → Vulkan 构建 `cpp_vision_t_vk.exe` → CPU 版 `cpp_vision_t.exe` 选用第一个存在的构建。`/health` 的 `vision_gpu` 只在实际使用 CUDA/Vulkan exe 时为 true，`vision_build` 为 `cuda`/`vulkan`/`cpu`；解码器始终固定在 CPU。客户端只发送窗口原始截图的 PNG/JPEG base64，不缩放；离线 `apus_fast.py` 默认保持原像素 + CPU，需显式传尺寸/GPU 参数。
 
 ## 4. 会话记忆与上下文策略
 
@@ -120,7 +120,7 @@ state_text() = "【已确认的事实与计划】\n- ..." + "【最近发生的�
 结论：
 - 快路径（T1，2–5 s/次）永远用短 state（≤ 数百 token），默认 `--n-ctx 4096` 足够；
 - 长上下文只用于 **T2 异步深思**（`--n-ctx 16384` 或 `32768`，内存代价 <0.5 GB）：把 digest 全文+局面摘要发进去做一次规划/复盘，几十秒到几分钟，不阻塞游戏；
-- 视觉题（首轮 19–23 s，热态 10–15 s）同理走异步；daemon 默认已把每帧归一化到 360 图像 token 且宽高 ≤1280×720（768×480 这类小图保持原像素），并把视觉塔放到 GPU（Vulkan 构建存在时）；需要更小网格时可调 `--vision-max-side 512`（v01 热态 6 s）或 `--vision-image-tokens`；
+- 视觉题（首轮 19–23 s，热态 10–15 s）同理走异步；daemon 默认已把每帧归一化到 360 图像 token 且宽高 ≤1280×720（768×480 这类小图保持原像素），并把视觉塔放到 GPU（存在 CUDA/Vulkan 构建时，优先 CUDA）；需要更小网格时可调 `--vision-max-side 512`（v01 热态 6 s）或 `--vision-image-tokens`；
 - 若要多题并发长上下文，服务端是串行 RLock，长请求会阻塞快请求——需要的话给 T2 单独起一个 daemon 实例（不同端口、独立进程、同一 gguf 由 OS 页缓存共享）。
 
 ### 4.4 会话前缀状态快照（默认开启）
@@ -154,7 +154,7 @@ state_text() = "【已确认的事实与计划】\n- ..." + "【最近发生的�
 | observe | 事件产生时 | 1–5 ms | 纯内存 |
 | T1 决策（depth 3，~200 token） | 事件驱动，数十秒一次 | 2–4 s | 2.2–3.0 s 热页；首题 5.7–7.9 s；demo 第 4 步 350 token → 4.4–5.6 s，命中前缀快照 2.94 s |
 | T1 决策（depth 1） | 简单二选一 | 1–2 s | smoke 1.65–1.92 s；会话 392/436 token 命中快照 4.11/3.08 s |
-| 视觉题（截图菜单） | 极低频 | 10–20 s | 常驻视觉进程：v01→A、v02→B（首轮 22.6 / 18.8 s，热态 10.4 / 15.1 s @depth1）；daemon 默认 1 帧 / 每帧 360 图像 token / 宽 ≤1280、高 ≤720，并在有 Vulkan 构建时默认启用 GPU 视觉塔（热态 8.2 / 13.9 s，512 档 5.5 / 14.1 s；CPU 回退 10.4 / 15.1 s）；`--vision-max-side 512` 热态 6.0 / 15.5 s，`256` 热态 3.9 / 13.4 s；**不进关键路径**，可后台预算 |
+| 视觉题（截图菜单） | 极低频 | 10–20 s | 常驻视觉进程：v01→A、v02→B（首轮 22.6 / 18.8 s，热态 10.4 / 15.1 s @depth1）；daemon 默认 1 帧 / 每帧 360 图像 token / 宽 ≤1280、高 ≤720，并在有 CUDA/Vulkan 构建时默认启用 GPU 视觉塔（优先 CUDA：稳态 encode 0.68 / 1.27 s、塔初始化约 16 s 一次性；Vulkan 热态 8.2 / 13.9 s，512 档 5.5 / 14.1 s；CPU 回退 10.4 / 15.1 s）；`--vision-max-side 512` 热态 6.0 / 15.5 s，`256` 热态 3.9 / 13.4 s；**不进关键路径**，可后台预算 |
 | T2 深思/长上下文 | 低频异步，不阻塞游戏循环 | 分钟级 | 8k≈150 s、16k≈250 s、32k≈625 s（实测，18–20 ms/token）；结果写回 digest |
 
 游戏节奏建议：决策请求与执行并行——模型在想下一步时，T0 层继续当前脚本动作（如走位/等待），拿到结果后在下一个安全点切换动作。
@@ -170,7 +170,7 @@ state_text() = "【已确认的事实与计划】\n- ..." + "【最近发生的�
 | 选择不在选项内（异常） | 取最高概率合法项（由 DecisionRuntime 保证） |
 | 停滞 | StallGuard 注入反思事件 → 再决策；连续停滞 → reset session / 换策略 |
 | 会话泄漏 | `--session-idle 3600` 空闲自动过期；`/session/reset` 手动清 |
-| 视觉题太慢 | 只在静态界面用；daemon 默认已按 360 图像 token 缩放并缓存（同一内容+参数直接复用）；还慢可调小 `--vision-image-tokens` 或加 `--vision-max-side 512` / 256；视觉塔默认用 GPU（存在 `-Vulkan` 构建时），没有 Vulkan 时自动 CPU 回退 |
+| 视觉题太慢 | 只在静态界面用；daemon 默认已按 360 图像 token 缩放并缓存（同一内容+参数直接复用）；还慢可调小 `--vision-image-tokens` 或加 `--vision-max-side 512` / 256；视觉塔默认用 GPU（存在 `-Cuda` 或 `-Vulkan` 构建时，优先 CUDA），都没有时自动 CPU 回退 |
 
 ## 8. 设计取舍（为什么不做成聊天式 Agent）
 
@@ -234,10 +234,10 @@ $py = '.build\venv\Scripts\python.exe'
 & $py scripts\apus_daemon.py --port 8765 --threads 12 --depth 3 --n-ctx 4096
 #    游戏快路径建议加会话上限：--max-recent 8 --max-digest 8 --max-state-chars 300
 #    前缀快照控制：--prefix-min 32 --prefix-slots 8；关闭：--no-prefix-cache
-#    默认视觉：1 帧 / 每帧 360 图像 token / 宽 ≤1280、高 ≤720 / GPU 视觉塔（存在 Vulkan 构建时自动启用）
+#    默认视觉：1 帧 / 每帧 360 图像 token / 宽 ≤1280、高 ≤720 / GPU 视觉塔（存在 CUDA 构建优先，其次 Vulkan）
 #      关闭 GPU：--no-vision-gpu；图像 token 预算：--vision-image-tokens；尺寸上限：--vision-max-width/--vision-max-height
 #      额外最长边上限：--vision-max-side（默认 0）；六帧片段：--vision-frames 6
-#    指定 exe：--exe .build\build-vulkan\bin\cpp_vision_t_vk.exe（或 CPU 版 .build\build-static\bin\cpp_vision_t.exe）
+#    指定 exe：--exe .build\build-cuda\bin\cpp_vision_t_cuda.exe（优先）、.build\build-vulkan\bin\cpp_vision_t_vk.exe（或 CPU 版 .build\build-static\bin\cpp_vision_t.exe）
 
 # 2) 健康检查与预热
 curl.exe -s http://127.0.0.1:8765/health
@@ -279,10 +279,10 @@ curl.exe -s -X POST http://127.0.0.1:8765/warmup -H "Content-Type: application/j
 
 - **多步会话前缀状态快照**：serve op0–op4 + daemon 每会话 slot（batch 对齐、逐位一致、LRU 淘汰）；见 §4.4 与 [PERFORMANCE.md](PERFORMANCE.md) §8。
 - **常驻视觉服务 + 服务端归一化**：serve op5 复用缓存的视觉塔（原分辨率首轮 22.6 / 18.8 s，热态 10.4 / 15.1 s）；daemon 默认按每帧 360 图像 token、宽 ≤1280、高 ≤720 缩放并缓存（320×240 等极小图会被官方最小网格放大到 352×224 一档）；`--vision-max-side` 仍支持 512（热态 v01 6.0 s）与 256（直接生成官方最小网格 352×224；热态 3.9 / 13.4 s，首轮 11.3 / 17.5 s）；降帧不可行（官方只允许 1 或 6 帧，daemon 默认 `--vision-frames 1`）。
-- **GPU 视觉塔（daemon 默认开启，可关闭）**：`scripts/build.ps1 -Vulkan` 构建出 `cpp_vision_t_vk.exe` 后，daemon 自动优先使用并在 `--vision-gpu` 默认开的情况下把视觉塔放到 GPU；视觉塔 encode 2.47 → 0.36 s（v01）/ 3.12 → 1.01 s（v02），热态 10.4 → 8.2 s（v01）/ 15.1 → 13.9 s（v02），512 档 6.0 → 5.5 s；解码器仍固定在 CPU（文本输出逐位一致），视觉塔输出与 CPU 非逐位一致（选择一致，概率差 ≤1.4pp）；离线 `apus_fast.py` 仍需显式传 `--vision-gpu`；见 [PERFORMANCE.md](PERFORMANCE.md) §7。
+- **GPU 视觉塔（daemon 默认开启，可关闭；优先 CUDA）**：`scripts/build.ps1 -Cuda`（优先）或 `-Vulkan` 构建后，daemon 自动按 CUDA → Vulkan 选用并在 `--vision-gpu` 默认开的情况下把视觉塔放到 GPU；CUDA 视觉塔稳态 encode 0.68 / 1.27 s（v01 / v02），首次 `tower_init` 约 16 s 为一次性开销；Vulkan 视觉塔 encode 2.47 → 0.36 s（v01）/ 3.12 → 1.01 s（v02），热态 10.4 → 8.2 s（v01）/ 15.1 → 13.9 s（v02），512 档 6.0 → 5.5 s；解码器仍固定在 CPU（Vulkan 构建文本输出逐位一致；CUDA 构建用 MSVC 编译，文本概率与 MinGW 静态版不逐位一致），视觉塔输出与 CPU 非逐位一致（选择一致，概率差 ≤1.4pp）；离线 `apus_fast.py` 仍需显式传 `--vision-gpu` 与 `--exe`；见 [PERFORMANCE.md](PERFORMANCE.md) §7。
 
 评估后不做：
 
-- **GPU（8 GB）权重 offload / Vulkan**：瓶颈是每 token 的 1.7–1.9 GiB 权重带宽；8 GB 只放得下 ~11 层 + output，实测 Vulkan 12 层热页仅快 13–19%，启动多 8–20 s，首次新长度更慢。CUDA 预估见 [PERFORMANCE.md](PERFORMANCE.md) §7。
+- **GPU（8 GB）权重 offload（Vulkan / CUDA）**：瓶颈是每 token 的 1.7–1.9 GiB 权重带宽；8 GB 只放得下 ~11 层 + output，实测 Vulkan 12 层热页仅快 13–19%，启动多 8–20 s，首次新长度更慢；CUDA 13.5 部分/混合 offload 同场实测无稳定收益、quick 反而慢约 25–40%。详见 [PERFORMANCE.md](PERFORMANCE.md) §7。
 - **8 线程 + Q3R**：同口径两轮 quick，8 线程比 12 线程慢约 20–25%；默认维持 12 线程。
 - **更细粒度的快照点**：该模型对 batch 切分敏感，非 128 对齐的快照会带来概率级浮点漂移；为保持与全量 prefill 逐位一致，快照只落在 `APUS_BATCH` 的整数倍。
