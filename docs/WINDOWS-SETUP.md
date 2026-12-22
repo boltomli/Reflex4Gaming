@@ -47,7 +47,7 @@ pwsh -File scripts\run_quickstart.ps1 verify
 - `.build/venv/`：Python 3.12 + torch 2.8.0（CPU）+ transformers 5.27.1 + safetensors/numpy/sentencepiece/pillow（官方固定版本）。
 - `.build/llama.cpp-ca717f3052fc52acb9c0849df901ced6dab34150/`：固定 commit 源码（tar 包 SHA-256 已核对）。
 - `.build/build-static/bin/cpp_vision_t.exe`：本仓库 `native/cpp_vision_serve.cpp` 编出的可执行文件（13.4 MB，静态链接）。它保留官方 `runtime/cpp_hidden.cpp` 的全部模式（`hidden` / `generate` / `vision` / `vision-generate` / `tokenize` / `validate`），并增加 `serve` 常驻模式（全量/快照恢复/保存/续 decode/释放/视觉共 6 种操作）、`APUS_NCTX`、`APUS_BATCH` 与 Windows 二进制 stdio 处理。`apus_fast.py`、`apus_daemon.py` 与 `run_quickstart.ps1` 都调用它。
-- `.build/build-vulkan/bin/cpp_vision_t_vk.exe`（可选，`-Vulkan` 构建）：启用 Vulkan 后端的同一份源码（28.7 MB），用于 `--vision-gpu` 的 GPU 视觉塔；解码器仍固定在 CPU，文本题输出与 CPU 版逐位一致。
+- `.build/build-vulkan/bin/cpp_vision_t_vk.exe`（可选，`-Vulkan` 构建）：启用 Vulkan 后端的同一份源码（28.7 MB），用于 `--vision-gpu` 的 GPU 视觉塔；解码器仍固定在 CPU，文本题输出与 CPU 版逐位一致。`apus_daemon.py` 未指定 `--exe` 时会自动优先使用它，不存在则回退 `.build/build-static/bin/cpp_vision_t.exe`；`apus_fast.py` 仍需显式传 `--exe` 与 `--vision-gpu`。
 
 ### setup.ps1 做了什么
 
@@ -71,27 +71,39 @@ $py = '.build\venv\Scripts\python.exe'
 # 离线批量跑题（进程内常驻 serve，多题复用）
 & $py scripts\apus_fast.py decide --input apus-reflex4\examples\quick.jsonl --depth 3 --threads 12 --timing
 & $py scripts\apus_fast.py check --depth 1 --timing        # smoke.jsonl
-# 图像题：同一常驻进程内跑（懒加载并缓存视觉塔，首次较慢）；大截图可加 --vision-max-side 512
+# 图像题：同一常驻进程内跑（懒加载并缓存视觉塔，首次较慢）
+# 离线 CLI 默认保持官方原始像素 + CPU；可显式指定尺寸/token/GPU（默认线程 12；vision.jsonl 的 v02 是 6 帧）
 & $py scripts\apus_fast.py decide --input apus-reflex4\examples\vision.jsonl --depth 1 --threads 12 --timing
 & $py scripts\apus_fast.py decide --input apus-reflex4\examples\vision.jsonl --depth 1 --vision-max-side 512 --timing
-#    可选 GPU 视觉塔（需先 -Vulkan 构建）：加 --vision-gpu 与 Vulkan 版 exe
+& $py scripts\apus_fast.py decide --input apus-reflex4\examples\vision.jsonl --depth 1 --vision-image-tokens 360 --timing
+#    GPU 视觉塔（需先 -Vulkan 构建）：加 --vision-gpu 与 Vulkan 版 exe
 & $py scripts\apus_fast.py decide --input apus-reflex4\examples\vision.jsonl --depth 1 --threads 12 --vision-gpu --exe .build\build-vulkan\bin\cpp_vision_t_vk.exe --timing
 
 # 常驻 HTTP 决策服务（适合游戏循环；默认 127.0.0.1:8765；会话前缀快照默认开启）
+# 默认视觉：1 帧 / 每帧 360 图像 token / 宽 ≤1280、高 ≤720；存在 Vulkan 构建时自动用 GPU 视觉塔（--vision-gpu 默认开）
 & $py scripts\apus_daemon.py --port 8765 --threads 12 --depth 3 --n-ctx 4096
 #   游戏快路径建议加：--max-recent 8 --max-digest 8 --max-state-chars 300
 #   前缀快照：--prefix-min 32 --prefix-slots 8；关闭：--no-prefix-cache
-#   图像题降分辨率：--vision-max-side 512（默认 0 = 保持原像素）
-#   GPU 视觉塔（可选）：加 --exe .build\build-vulkan\bin\cpp_vision_t_vk.exe --vision-gpu
+#   视觉配置：--vision-image-tokens 360（每帧预算）--vision-max-width 1280 --vision-max-height 720
+#             --vision-max-side N（额外最长边上限，默认 0）--vision-frames 1|6（默认 1，6 帧需显式开启）
+#             --no-vision-gpu（关闭 GPU 视觉塔；无 Vulkan 构建时自动回退 CPU）
+#   指定 exe：--exe .build\build-static\bin\cpp_vision_t.exe（强制 CPU）或 --exe .build\build-vulkan\bin\cpp_vision_t_vk.exe
 #   长上下文「深思」另起一个实例：--port 8766 --n-ctx 16384
 
-# 健康检查 / 预热 / 单次决策
+# 健康检查 / 预热 / 单次决策（/health 会显示实际 vision_build / vision_gpu / vision_exe 等）
 curl.exe -s http://127.0.0.1:8765/health
 curl.exe -s -X POST http://127.0.0.1:8765/warmup -H "Content-Type: application/json" -d "{}"
 curl.exe -s -X POST http://127.0.0.1:8765/decide -H "Content-Type: application/json" --data-binary "@row.json"
 
 # 无游戏跑内置 Demo（4 步通关；写步骤日志）
 & $py scripts\game_client.py --demo --steps 8 --interval 0 --log logs\demo_run.jsonl
+
+# 真实游戏窗口：列出窗口，按进程名/窗口标题/窗口 id 选窗，截帧发给 daemon 并按选项执行键鼠动作
+& $py scripts\game_client.py --list-windows
+& $py scripts\game_client.py --process-name Game.exe --steps 0 --interval 0 --log logs\game_run.jsonl
+#   Ctrl+F12 急停（或 Ctrl+C）；--dry-run 只截帧请求不注入输入；--start-delay 5 倒计时后激活窗口
+#   选窗：--window-id 0x... 或 --window-title 子串；多 profile：--game <name>（在 game_actions.json 的 games 下定义）
+#   截帧：--capture-region client|window|monitor，--capture-method screen|print；六帧：--frames 6（服务端要 --vision-frames 6）
 ```
 
 `row.json` 是一行官方 schema：
@@ -100,11 +112,20 @@ curl.exe -s -X POST http://127.0.0.1:8765/decide -H "Content-Type: application/j
 {"id":"step-1","kind":"choice","state":"金币 120，铁剑售价 100。","question":"现在应该买下铁剑吗？","options":["买下铁剑","先不买"],"option_ids":["0","1"]}
 ```
 
+图像题可在同一行里去掉官方 `frames`，改用传输键内联一帧 base64 PNG/JPEG（随请求体发送，服务端按默认 1 帧 / 360 图像 token / ≤1280×720 归一化并缓存）：
+
+```json
+{"id":"frame-1","kind":"choice","state":"你在操作一台 Windows PC 上的游戏。","question":"观察当前游戏画面，下一步最应该执行哪个动作？","options":["向前移动","原地等待"],"option_ids":["0","1"],"frame_b64":"<base64 PNG/JPEG>"}
+```
+
+返回里会带 `vision: {frames, frame_sizes, image_tokens, image_tokens_per_frame, gpu}`。`frames_b64` 接受 1 或 6 帧的 base64 列表；默认服务只接受 1 帧，6 帧需以 `--vision-frames 6` 启动。也可以继续用路径 `frames`（相对 `--media-root`，默认官方 examples 目录），服务端同样归一化后跑。图像 token 与尺寸上限由服务端参数决定，帧数由客户端请求决定。
+
 或直接用会话接口（客户端只发增量观察，服务端组装 state）：
 
 ```powershell
 curl.exe -s -X POST http://127.0.0.1:8765/session/observe -H "Content-Type: application/json" -d '{"session_id":"s1","text":"金币 120，铁剑售价 100。","kind":"fact"}'
 curl.exe -s -X POST http://127.0.0.1:8765/session/decide -H "Content-Type: application/json" -d '{"session_id":"s1","question":"现在应该买下铁剑吗？","options":["买下铁剑","先不买"],"kind":"choice"}'
+#    带画面时在同一个 JSON 里加 "frame_b64":"<base64>"（或 "frames_b64":[...]）
 curl.exe -s -X POST http://127.0.0.1:8765/session/state -H "Content-Type: application/json" -d '{"session_id":"s1"}'
 ```
 
@@ -127,7 +148,7 @@ pwsh -File scripts\run_quickstart.ps1 decide --input examples\vision.jsonl --dep
 | `APUS_REFLEX4_ROOT` | 官方快照目录，默认 `<repo>/apus-reflex4` |
 | `APUS_NCTX` | serve 进程上下文窗口（256..65536，默认 4096），由 `--n-ctx` 自动设置 |
 | `APUS_BATCH` | prefill batch/ubatch 大小（默认 128；同时也是前缀快照的对齐单位：快照点只取该值的整数倍。改动它会改变输出的浮点细节） |
-| `APUS_VISION_GPU` | `1` 时视觉塔用 GPU（仅 Vulkan 构建生效；等价于 `--vision-gpu`，自动选独显） |
+| `APUS_VISION_GPU` | `1` 时视觉塔用 GPU（仅 Vulkan 构建生效，自动选独显；CPU 版 exe 忽略）。`apus_daemon.py` 的 `--vision-gpu` 默认开，使用 Vulkan 版 exe 时自动设为 `1`；`apus_fast.py` 需显式加 `--vision-gpu` |
 | `APUS_VISION_TIMING` | `1` 时在 serve 日志打印视觉塔初始化与 tokenize/encode/LLM 耗时拆分 |
 | `APUS_TOOLCHAIN_DIR` | 构建时加入 PATH 的 MinGW bin 目录 |
 | `APUS_MAKE` | 构建时显式指定 make 可执行文件 |
@@ -146,7 +167,13 @@ pwsh -File scripts\run_quickstart.ps1 decide --input examples\vision.jsonl --dep
 | `quickstart.sh verify` 失败 | `apus-reflex4/` 内文件被改过；删除被改文件后重新 `setup.ps1` 下载（`setup.ps1` 按大小跳过完整文件；必要时手动删除该文件） |
 | `/decide` 报 400 | 请求不是一行官方 schema（缺字段/多余字段/kind 与选项数不合法）；错误信息在 `{"error": ...}` |
 | 会话接口 404 | `session_id` 未知或路由不存在；先 `/session/observe` 创建或显式 `/session/reset` 后重试 |
-| 视觉题很慢 | 主耗时是 CPU LLM prefill（图像 token + 文本），视觉塔热态 encode 仅 2.5–3.1 s；首轮约 19–23 s、热态 10–15 s。大截图加 `--vision-max-side 512`（v01 热态 6 s）或 `256`（直接生成官方最小网格 352×224；热态 3.9 / 13.4 s，首轮 11.3 / 17.5 s）；可选 `-Vulkan` 构建 + `--vision-gpu` 把视觉塔放 GPU（热态 8.2 / 13.9 s，非逐位一致）；只做低频/后台 |
+| 视觉题很慢 | 主耗时是 CPU LLM prefill（图像 token + 文本）；首轮约 19–23 s、热态 10–15 s（原分辨率 CPU）。daemon 默认已按每帧 360 图像 token、宽 ≤1280、高 ≤720 缩放并缓存，存在 `-Vulkan` 构建时自动把视觉塔放 GPU（热态 8.2 / 13.9 s，非逐位一致）；还慢可调小 `--vision-image-tokens` 或加 `--vision-max-side 512`（v01 热态 6 s）/ `256`（官方最小网格 352×224；热态 3.9 / 13.4 s）；只做低频/后台 |
+| `/health` 里 `vision_gpu:false` / `vision_build:"cpu"` | 没有 `.build/build-vulkan/bin/cpp_vision_t_vk.exe`（先 `pwsh -File scripts\build.ps1 -Vulkan`），或显式传了 CPU 版 `--exe`，或加了 `--no-vision-gpu`；这是如实反映实际生效的视觉塔 |
+| `/decide` 报 `server allows at most 1 frame(s)` | daemon 默认 `--vision-frames 1`；6 帧片段需以 `--vision-frames 6` 启动，客户端同时加 `--frames 6` |
+| 客户端找不到窗口 / 匹配多个窗口 | 先 `& $py scripts\game_client.py --list-windows` 看 `hwnd/pid/process/title`；用 `--process-name`（可省略 `.exe`）或 `--window-title` 子串，多个匹配时用 `--window-id 0x...` 精确指定；都不传时取前台窗口 |
+| 客户端无法激活游戏窗口 | 会提示 10 s 内手动 Alt+Tab 或点击切到游戏窗口（期间 Ctrl+F12 可停）；部分独占/管理员权限进程需要以同等权限运行客户端 |
+| 键鼠没反应 / 视角转多或转少 | 输入走 `SendInput` 物理扫键码（与系统键盘布局无关，但游戏内改键需对应改 `game_actions.json`）；相对鼠标位移受 Windows 指针加速影响，建议关闭「提高指针精确度」；可用 `--dry-run` 先确认截帧与选项，再检查 `--capture-method print` |
+| 截出来是黑屏/不完整 | 默认 `--capture-region client --capture-method screen` 用 GDI 截客户区；被遮挡或独占全屏时可试 `--capture-method print`、`--capture-region window` 或 `--capture-region monitor`；有反截屏保护的游戏需改用其他抓屏方案 |
 | 多步会话没有变快 | 前缀快照要求 prompt 前 128 token 的整数倍前缀稳定：`recent` 环形缓冲回绕或 `max_state_chars` 截断后，公共前缀通常不足 128 token，会自动回退全量 prefill；保持 digest 为较长的稳定事实即可继续命中 |
 | 中文路径/编码 | 建议仓库放在纯 ASCII 路径（避免中文与空格） |
 

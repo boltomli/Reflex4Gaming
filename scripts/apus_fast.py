@@ -24,6 +24,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -37,9 +38,35 @@ WIDTH = 2048
 LIMIT = 4096
 IMAGE_TOKEN = 248056
 DEFAULT_EXE = ROOT / ".build" / "build-static" / "bin" / "cpp_vision_t.exe"
+DEFAULT_VULKAN_EXE = ROOT / ".build" / "build-vulkan" / "bin" / "cpp_vision_t_vk.exe"
 DEFAULT_GGUF = UPSTREAM / "APUS-Reflex4-Q4_K_M.gguf"
 DEFAULT_MMPROJ = UPSTREAM / "mmproj-Reflex4-F16.gguf"
 PROJECTIONS = RUNTIME / "apus.safetensors"
+
+# Server-side vision input policy. One image token covers a 32x32 pixel cell
+# (patch_size 16 * merge_size 2); 360 tokens is the canonical 1-frame grid
+# (24x15 = 768x480), and frames are never sent larger than 720p (1280x720).
+VISION_ALIGN = 32
+VISION_MIN_PIXELS = 65536
+VISION_MAX_PIXELS = 16777216
+DEFAULT_VISION_IMAGE_TOKENS = 360
+DEFAULT_VISION_MAX_WIDTH = 1280
+DEFAULT_VISION_MAX_HEIGHT = 720
+DEFAULT_VISION_FRAMES = 1
+VISION_CACHE_KEEP = 256
+
+
+def default_exe(*, prefer_vulkan: bool = False) -> Path:
+    """Return the serve binary: the Vulkan build when asked and present."""
+    if prefer_vulkan and DEFAULT_VULKAN_EXE.is_file():
+        return DEFAULT_VULKAN_EXE
+    return DEFAULT_EXE
+
+
+def is_vulkan_exe(exe: Path) -> bool:
+    """True for a Vulkan-enabled serve build (GPU vision tower capable)."""
+    path = Path(exe)
+    return path.stem.casefold().endswith("_vk") or "vulkan" in str(path.parent).casefold()
 
 
 class HiddenServer:
@@ -335,20 +362,121 @@ def vision_cache_dir() -> Path:
     return ROOT / ".build" / "vision_frames"
 
 
-def prepare_vision_row(row: dict, *, source_root: Path, cache_root: Path, max_side: int) -> dict:
-    """Resize frames to max_side and point the row at cached copies under cache_root.
+def plan_vision_dims(width: int, height: int, *, max_side: int = 0,
+                     image_tokens: int = 0, max_width: int = 0,
+                     max_height: int = 0) -> tuple[int, int]:
+    """Choose the final 32-aligned frame size the official processor will keep.
 
-    Dimensions are aligned to multiples of 32 patches. When the scaled frame falls
-    below the official processor minimum area (shortest_edge = 65536, i.e. the
-    processor would upscale it to the smallest 32-aligned grid such as 352x224),
-    the original is resized straight to that grid instead of writing a smaller
-    frame that the processor would resample again. Rows without frames or with
-    invalid frame entries are returned unchanged for the official validator.
+    Image tokens are 32x32 pixel grid cells. The chosen size keeps each frame
+    within the token budget and the pixel caps, never upsizes except for the
+    official shortest_edge minimum, and already lies on the processor's grid so
+    the processor does not resample it a second time.
     """
-    align, min_pixels, max_pixels = 32, 65536, 16777216
-    if not max_side or "frames" not in row or not isinstance(row.get("frames"), list):
-        return row
+    w, h = max(1, int(width)), max(1, int(height))
+    scale = 1.0
+    if image_tokens and image_tokens > 0:
+        native_tokens = (w / VISION_ALIGN) * (h / VISION_ALIGN)
+        scale = min(scale, math.sqrt(float(image_tokens) / native_tokens))
+    if max_side and max_side > 0:
+        scale = min(scale, float(max_side) / max(w, h))
+    if max_width and max_width > 0:
+        scale = min(scale, float(max_width) / w)
+    if max_height and max_height > 0:
+        scale = min(scale, float(max_height) / h)
+    tw = max(1, int(round(w * scale / VISION_ALIGN)))
+    th = max(1, int(round(h * scale / VISION_ALIGN)))
+    while image_tokens and image_tokens > 0 and tw * th > image_tokens and (tw > 1 or th > 1):
+        excess_w = tw - w * scale / VISION_ALIGN
+        excess_h = th - h * scale / VISION_ALIGN
+        if excess_w >= excess_h and tw > 1:
+            tw -= 1
+        elif th > 1:
+            th -= 1
+        else:
+            break
+    nw, nh = tw * VISION_ALIGN, th * VISION_ALIGN
+    area = nw * nh
+    if area < VISION_MIN_PIXELS:
+        beta = math.sqrt(VISION_MIN_PIXELS / float(area))
+        nw = int(math.ceil(nw * beta / VISION_ALIGN)) * VISION_ALIGN
+        nh = int(math.ceil(nh * beta / VISION_ALIGN)) * VISION_ALIGN
+    elif area > VISION_MAX_PIXELS:
+        beta = math.sqrt(area / float(VISION_MAX_PIXELS))
+        nw = max(VISION_ALIGN, int(math.floor(nw / beta / VISION_ALIGN)) * VISION_ALIGN)
+        nh = max(VISION_ALIGN, int(math.floor(nh / beta / VISION_ALIGN)) * VISION_ALIGN)
+    return nw, nh
+
+
+def _vision_tag(max_side: int, image_tokens: int, max_width: int, max_height: int) -> str:
+    return f"{int(max_side)}:{int(image_tokens)}:{int(max_width)}:{int(max_height)}:grid3"
+
+
+def _render_vision_bytes(data: bytes, *, max_side: int, image_tokens: int,
+                         max_width: int, max_height: int) -> bytes:
+    if not any(v > 0 for v in (max_side, image_tokens, max_width, max_height)):
+        return data
     from io import BytesIO
+    from PIL import Image
+    with Image.open(BytesIO(data)) as im:
+        im = im.convert("RGB")
+        w, h = im.size
+        nw, nh = plan_vision_dims(w, h, max_side=max_side, image_tokens=image_tokens,
+                                  max_width=max_width, max_height=max_height)
+        if (nw, nh) == (w, h):
+            return data
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        out = BytesIO()
+        im.resize((nw, nh), resample).save(out, format="PNG")
+        return out.getvalue()
+
+
+def _prune_vision_cache(cache_root: Path, keep: int = VISION_CACHE_KEEP) -> None:
+    try:
+        files = sorted((p for p in cache_root.glob("*.png") if p.is_file()),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    if len(files) <= keep:
+        return
+    for old in files[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def cache_vision_frame(data: bytes, *, cache_root: Path, max_side: int = 0,
+                       image_tokens: int = 0, max_width: int = 0,
+                       max_height: int = 0) -> str:
+    """Cache one frame under its content+sizing hash; return its relative name."""
+    cache_root.mkdir(parents=True, exist_ok=True)
+    tag = _vision_tag(max_side, image_tokens, max_width, max_height)
+    key = hashlib.sha256(data + b"\x00" + tag.encode()).hexdigest()[:20]
+    name = key + ".png"
+    out_path = cache_root / name
+    if not out_path.exists():
+        rendered = _render_vision_bytes(data, max_side=max_side, image_tokens=image_tokens,
+                                        max_width=max_width, max_height=max_height)
+        tmp = cache_root / f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_bytes(rendered)
+        tmp.replace(out_path)
+        _prune_vision_cache(cache_root)
+    return name
+
+
+def prepare_vision_row(row: dict, *, source_root: Path, cache_root: Path,
+                       max_side: int = 0, image_tokens: int = 0,
+                       max_width: int = 0, max_height: int = 0) -> dict:
+    """Materialize a row's frames into cache_root on the final vision grid.
+
+    Paths resolve under source_root (official examples or --media-root) and are
+    cached by content plus sizing parameters, so identical frames are resized
+    once and the read-only official snapshot is never modified. Rows without
+    frames or with invalid frame entries are returned unchanged for the official
+    validator.
+    """
+    if "frames" not in row or not isinstance(row.get("frames"), list):
+        return row
     names = []
     for name in row["frames"]:
         if not isinstance(name, str) or not name.strip():
@@ -357,41 +485,47 @@ def prepare_vision_row(row: dict, *, source_root: Path, cache_root: Path, max_si
         if rel.is_absolute() or ".." in rel.parts:
             return row
         src = (source_root / rel).resolve()
-        if not src.is_file():
+        if not src.is_file() or not 0 < src.stat().st_size <= 16 * 1024**2:
             return row
-        data = src.read_bytes()
-        key = hashlib.sha256(data + b"\x00" + (str(int(max_side)) + ":grid2").encode()).hexdigest()[:20]
-        out_name = key + ".png"
-        out_path = cache_root / out_name
-        names.append(out_name)
-        if out_path.exists():
-            continue
-        from PIL import Image
-        tmp = out_path.with_suffix(".tmp")
-        with Image.open(BytesIO(data)) as im:
-            im = im.convert("RGB")
-            w, h = im.size
-            scale = min(1.0, float(max_side) / max(w, h))
-            nw = max(align, int(round(w * scale / align)) * align)
-            nh = max(align, int(round(h * scale / align)) * align)
-            area = nw * nh
-            if area < min_pixels:
-                beta = math.sqrt(min_pixels / float(area))
-                nw = int(math.ceil(nw * beta / align)) * align
-                nh = int(math.ceil(nh * beta / align)) * align
-            elif area > max_pixels:
-                beta = math.sqrt(area / float(max_pixels))
-                nw = max(align, int(math.floor(nw / beta / align)) * align)
-                nh = max(align, int(math.floor(nh / beta / align)) * align)
-            if (nw, nh) == (w, h):
-                tmp.write_bytes(data)
-            else:
-                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-                im.resize((nw, nh), resample).save(tmp, format="PNG")
-        tmp.replace(out_path)
+        names.append(cache_vision_frame(src.read_bytes(), cache_root=cache_root,
+                                        max_side=max_side, image_tokens=image_tokens,
+                                        max_width=max_width, max_height=max_height))
     out = dict(row)
     out["frames"] = names
     return out
+
+
+def vision_grid_tokens(width: int, height: int) -> int:
+    """Image token count the official processor produces for a width x height frame."""
+    scale = 1.0
+    resized = False
+    w = max(VISION_ALIGN, int(round(width / VISION_ALIGN)) * VISION_ALIGN)
+    h = max(VISION_ALIGN, int(round(height / VISION_ALIGN)) * VISION_ALIGN)
+    area = w * h
+    if area > VISION_MAX_PIXELS:
+        beta = math.sqrt(width * height / float(area))
+        resized = True
+        w = max(VISION_ALIGN, int(math.floor(width / beta / VISION_ALIGN)) * VISION_ALIGN)
+        h = max(VISION_ALIGN, int(math.floor(height / beta / VISION_ALIGN)) * VISION_ALIGN)
+    elif area < VISION_MIN_PIXELS:
+        beta = math.sqrt(VISION_MIN_PIXELS / float(area))
+        resized = True
+        w = max(VISION_ALIGN, int(math.ceil(width * beta / VISION_ALIGN)) * VISION_ALIGN)
+        h = max(VISION_ALIGN, int(math.ceil(height * beta / VISION_ALIGN)) * VISION_ALIGN)
+    return (w // VISION_ALIGN) * (h // VISION_ALIGN)
+
+
+def vision_frame_info(names, cache_root: Path) -> dict:
+    """Summarize cached frames: pixel sizes and image-token grid cells."""
+    from PIL import Image
+    sizes, tokens = [], []
+    for name in names:
+        with Image.open(cache_root / name) as im:
+            w, h = im.size
+        sizes.append([w, h])
+        tokens.append(vision_grid_tokens(w, h))
+    return {"frames": len(sizes), "frame_sizes": sizes, "image_tokens": sum(tokens),
+            "image_tokens_per_frame": tokens}
 
 
 def run_decide(args) -> int:
@@ -405,7 +539,8 @@ def run_decide(args) -> int:
     mmproj = Path(args.mmproj).resolve() if args.mmproj else None
     source_media = Path(args.media_root) if args.media_root else EXAMPLES
     cache_root = None
-    if args.vision_max_side > 0:
+    if any(v > 0 for v in (args.vision_max_side, args.vision_image_tokens,
+                           args.vision_max_width, args.vision_max_height)):
         cache_root = vision_cache_dir()
         cache_root.mkdir(parents=True, exist_ok=True)
     media_root = cache_root if cache_root is not None else source_media
@@ -427,7 +562,10 @@ def run_decide(args) -> int:
         for index, row in enumerate(rows):
             if cache_root is not None:
                 row = prepare_vision_row(row, source_root=source_media, cache_root=cache_root,
-                                         max_side=args.vision_max_side)
+                                         max_side=args.vision_max_side,
+                                         image_tokens=args.vision_image_tokens,
+                                         max_width=args.vision_max_width,
+                                         max_height=args.vision_max_height)
             t0 = time.perf_counter()
             result = session.predict(row, forward, depth=args.depth)
             total = (time.perf_counter() - t0) * 1000.0
@@ -453,7 +591,13 @@ def main(argv=None) -> int:
         s.add_argument("--mmproj", type=Path, default=DEFAULT_MMPROJ)
         s.add_argument("--media-root", type=Path, default=None)
         s.add_argument("--vision-max-side", type=int, default=0,
-                       help="downscale frames so max(w,h) <= N (multiple of 32); 0 disables")
+                       help="cap frame longest side at N pixels (multiple of 32); 0 disables")
+        s.add_argument("--vision-image-tokens", type=int, default=0,
+                       help="target image tokens per frame (32x32 px cells); 0 disables")
+        s.add_argument("--vision-max-width", type=int, default=0,
+                       help="cap frame width in pixels; 0 disables")
+        s.add_argument("--vision-max-height", type=int, default=0,
+                       help="cap frame height in pixels; 0 disables")
         s.add_argument("--vision-gpu", action="store_true",
                        help="run the vision tower on the GPU (needs the Vulkan build)")
         s.add_argument("--server-log", type=Path, default=None)

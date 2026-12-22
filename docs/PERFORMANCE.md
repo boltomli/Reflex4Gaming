@@ -27,7 +27,7 @@
 | vision --depth 1 + `--vision-max-side 256` | v01→A（0.991）、v02→B（0.988） | 首轮 11.3 / 17.5 s；热态 3.9 / 13.4 s |
 | vision --depth 1 + `--vision-gpu`（Vulkan 构建） | v01→A、v02→B | 首轮 21.5 / 17.6 s；热态 8.2 / 13.9 s（§6） |
 
-**结论：最佳配置 = Q4_K_M + 静态 CPU 构建 + 常驻 serve + 12 线程**，比官方逐题新进程快 7–9 倍，且输出逐位一致。多步会话与图像题进一步受益于前缀状态快照（§8）与常驻视觉进程（§6）；快照与冷启动全量 prefill 逐位一致（按 batch 对齐），视觉塔可选放到 GPU（Vulkan 构建，§7，非逐位一致）。
+**结论：最佳配置 = Q4_K_M + 静态 CPU 构建 + 常驻 serve + 12 线程**，比官方逐题新进程快 7–9 倍，且输出逐位一致。多步会话与图像题进一步受益于前缀状态快照（§8）与常驻视觉进程（§6）；快照与冷启动全量 prefill 逐位一致（按 batch 对齐），视觉塔在 Vulkan 构建下默认放到 GPU（§7，非逐位一致）。
 
 ## 2. 时间分解
 
@@ -97,7 +97,7 @@
 
 ## 6. 视觉题耗时拆分与常驻视觉
 
-Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve` 的 op 5）：进程启动时可选传入 `mmproj`，首次图像请求懒加载 `mtmd` 视觉塔并常驻，后续帧复用同一个塔，不再为每题另起子进程。
+Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve` 的 op 5）：进程启动时可选传入 `mmproj`，首次图像请求懒加载 `mtmd` 视觉塔并常驻，后续帧复用同一个塔，不再为每题另起子进程。下表的原分辨率/512/256 是离线 `apus_fast.py` 的显式档位；`apus_daemon.py` 默认已启用「每帧 360 图像 token + 宽 ≤1280、高 ≤720」归一化，并在存在 Vulkan 构建时默认把视觉塔放到 GPU（见本节末尾与 §7）。
 
 `APUS_VISION_TIMING=1` 时 server 日志会拆分输出 `tokenize / encode（mtmd_batch_encode）/ llm（文本 + 图像 token 的 LLM prefill）`。热态实测（同进程内重复请求）：
 
@@ -111,11 +111,35 @@ Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve
 - 总耗时的大头是 **CPU LLM prefill**（图像 token 360/576 个，约 15–17 ms/token，加上问题/选项/模板的文本 token）；视觉塔热态 encode 在 CPU 上只有 2.5–3.1 s，放到 GPU 后 0.36–1.0 s。
 - **首轮 vs 热态**：进程内首次视觉请求还要懒加载视觉塔（约 3–4 s，取决于页缓存）、触发首次 LLM prefill 的缺页，并可能（首次运行）编译 Vulkan shader。原分辨率下首轮：CPU 22.6 / 18.8 s（v01 / v02），GPU 21.5 / 17.6 s；512 档首轮：CPU 17.3 / 19.4 s，GPU 19.7 / 19.0 s。热态指同进程内再次请求的稳态值（±10–20% 波动）。
 - 常驻视觉进程相比官方逐题新进程（旧子进程回退 28.5 / 24.3 s）省去子进程的模型/overlay/context 加载和视觉塔重复初始化。
-- GPU 视觉塔需要 `scripts/build.ps1 -Vulkan` 构建的 `cpp_vision_t_vk.exe` 加 `--vision-gpu`；解码器仍固定在 CPU 上（与 CPU 构建的文本输出逐位一致），详见 §7。GPU 视觉塔与 CPU 视觉塔**不是逐位一致**（F16 矩阵乘顺序不同）：v01 的 T1 概率 0.99744 → 0.99648、v02 0.98126 → 0.96736，选择不变（A / B）；官方只有 2 道视觉例题，按近似结果看待。
+- GPU 视觉塔需要 `scripts/build.ps1 -Vulkan` 构建的 `cpp_vision_t_vk.exe`（daemon 会自动优先使用并默认开 `--vision-gpu`；离线 CLI 需显式加 `--vision-gpu`）；解码器仍固定在 CPU 上（与 CPU 构建的文本输出逐位一致），详见 §7。GPU 视觉塔与 CPU 视觉塔**不是逐位一致**（F16 矩阵乘顺序不同）：v01 的 T1 概率 0.99744 → 0.99648、v02 0.98126 → 0.96736，选择不变（A / B）；官方只有 2 道视觉例题，按近似结果看待。
 
-### 降分辨率（`--vision-max-side N`，默认 0 关闭）
+### daemon 默认视觉归一化（1 帧 / 360 图像 token / 宽 ≤1280、高 ≤720 / GPU 优先）
 
-帧按最长边缩到 N 并保持宽高比，尺寸对齐到 32 的倍数，缓存到 `.build/vision_frames/`（按内容 + N 哈希命名）。官方视觉预处理器（`preprocessor_config.json`：`shortest_edge=65536`、`longest_edge=16777216`、`patch_size=16`、`merge_size=2`）会把 32 对齐但面积不足 65536 的帧向上放大到最小网格（如 256×160 → 352×224）；本实现直接按该规则生成最终帧，使处理器不再二次缩放（下为 CPU 塔，forward 首轮 → 热态）：
+官方视觉预处理器（`preprocessor_config.json`：`shortest_edge=65536`、`longest_edge=16777216`、`patch_size=16`、`merge_size=2`）按 32×32 像素网格计图像 token（32 像素对齐，最小 65536 像素、最大 16777216 像素）。`apus_daemon.py` 默认 `--vision-image-tokens 360`、`--vision-max-width 1280`、`--vision-max-height 720`、`--vision-gpu` 开、`--vision-frames 1`：
+
+- 客户端只发窗口原始截图（`frame_b64`/`frames_b64` 内联 base64 PNG/JPEG，或路径 `frames`）；服务端按 token 预算与宽高上限等比缩放（不放大，官方最小网格除外）、32 对齐并直接生成官方最终网格，处理器不再二次缩放。
+- 缓存到 `.build/vision_frames/`，按「内容哈希 + 尺寸参数」命名，同一帧/同样参数直接命中；保留最近 256 张（按 mtime 清理）。不写入官方 `apus-reflex4/`。
+- 默认参数下的网格映射（宽×高 / 每帧图像 token）：
+
+| 输入尺寸 | 默认输出 | 图像 token |
+|---|---|---|
+| 1920×1080 / 2560×1440 / 1280×720 / 1600×900 | 800×448 | 350 |
+| 3440×1440 | 928×384 | 348 |
+| 1024×768 | 704×512 | 352 |
+| 1920×1200 | 768×480 | 360 |
+| 768×480（官方 v01 帧） | 768×480（不缩放） | 360 |
+| 800×600 | 704×512 | 352 |
+| 640×480 | 640×480 | 300 |
+| 384×256（官方 v02 帧） | 384×256（不缩放） | 96 |
+| 400×300 | 384×288 | 108 |
+| 320×240 | 320×256（32 对齐） | 80 |
+
+- 官方 v01 在默认参数下网格不变（768×480、360 图像 token、493 总 token）；v02 是 6 帧，daemon 默认 `--vision-frames 1` 会拒绝，需显式 `--vision-frames 6`，每帧 384×256（6×96=576 图像 token）不变。真实窗口截图（如 936×540 客户区）默认输出 800×448、350 图像 token，实测服务端日志 `encode: copying image 1/1 to input buffer (nx=800, ny=448)`、`output embedding shape [2048, 350, 1]`、返回 `vision: {frames:1, frame_sizes:[[800,448]], image_tokens:350, gpu:true}`。
+- 帧数由客户端请求决定（官方只允许 1 或 6 帧）；`--vision-frames 1` 之外的情况需显式放宽。降帧不可行（官方只允许 1 或 6 帧）。
+
+### 降分辨率（`--vision-max-side N`；离线 CLI 默认 0，daemon 中为额外最长边上限）
+
+帧按最长边缩到 N 并保持宽高比，尺寸对齐到 32 的倍数，缓存到 `.build/vision_frames/`（按内容 + 参数哈希命名）。官方视觉预处理器会把 32 对齐但面积不足 65536 的帧向上放大到最小网格（如 256×160 → 352×224）；本实现直接按该规则生成最终帧，使处理器不再二次缩放（下为 CPU 塔，forward 首轮 → 热态）：
 
 | `--vision-max-side` | v01 帧 / 图像 token / 总 token | v01 结果 / forward | v02 帧 / 图像 token / 总 token | v02 结果 / forward |
 |---|---|---|---|---|
@@ -125,10 +149,10 @@ Q4_K_M，12 线程，depth 1。图像题在常驻 serve 进程内完成（`serve
 
 - 512 档只影响大于 512 的截图（例如 1920×1080 会缩到 512×288，约 144 视觉 token），小图保持原像素不变；两题选择与默认档一致。
 - 256 档及更低档位直接生成官方最小网格（实际帧 352×224，可能大于 N——这是官方 `shortest_edge=65536` 下限，不是参数失效）：token 数与“先缩到 256×160 再被放大”相同，但只有一次重采样；实测 `--vision-max-side 352` 与新 256 路径输出逐位相同（v01 T1 0.99120）。256 档对 v02 也生效（图像 token 576 → 462），继续调小不再省 token。
-- 默认 0 保持官方像素流程；大截图建议 `--vision-max-side 512`。降帧不可行（官方视觉输入只允许 1 帧或 6 帧）。
+- 离线 `apus_fast.py` 默认 0 保持官方像素流程（可用 `--vision-image-tokens` / `--vision-max-width` / `--vision-max-height` / `--vision-max-side` 任一显式启用缩放）；`apus_daemon.py` 默认按上面 360 token / ≤1280×720 归一化，`--vision-max-side` 是在此之上的额外上限（默认 0）。降帧不可行（官方视觉输入只允许 1 帧或 6 帧）。
 - 注意官方 `runtime/cpp.py` 对非 serve 的视觉请求有 4096 token 上限，与 `--n-ctx` 无关；serve 的 op 5 不受此限。
 
-## 7. GPU / Vulkan / CUDA（LLM offload 不推荐；视觉塔可选）
+## 7. GPU / Vulkan / CUDA（LLM offload 不推荐；视觉塔默认 GPU，可回退 CPU）
 
 **Vulkan 部分 offload（已实测，结论：不做）**
 
@@ -153,10 +177,10 @@ Q4_K_M 33.07 GiB 构成：PLE 13.11 / exps 18.16 / dense 1.14 / output 0.39 / to
 **视觉塔上 GPU（可选，已验证）**
 
 - 构建：`pwsh -File scripts\build.ps1 -Vulkan`（需要 Vulkan SDK；cmake 打开 `GGML_VULKAN=ON`，链接 `ggml-vulkan` + 运行时 shader 编译库 `shaderc` + `vulkan-1`），产物 `.build/build-vulkan/bin/cpp_vision_t_vk.exe`（28.7 MB；CPU 版 13.4 MB）；`-SkipLibs` 只重编 exe。
-- 运行：`cpp_vision_t_vk.exe` 配合 `--vision-gpu`（`apus_fast.py` / `apus_daemon.py`，底层设 `APUS_VISION_GPU=1`）。`mtmd` 自动选择第一个 GPU 类型 Vulkan 设备（独显优先，集成显卡属 IGPU 类型会被跳过），无需额外环境变量；CPU 版 exe 忽略该开关。
+- 运行：`cpp_vision_t_vk.exe` 配合 `--vision-gpu`（底层设 `APUS_VISION_GPU=1`）。`mtmd` 自动选择第一个 GPU 类型 Vulkan 设备（独显优先，集成显卡属 IGPU 类型会被跳过），无需额外环境变量；CPU 版 exe 忽略该开关（mtmd 自动回退 CPU）。`apus_daemon.py` 的 `--vision-gpu` 默认开启，且 `--exe` 未指定时若存在 Vulkan 构建会自动选用 `cpp_vision_t_vk.exe`（不存在则回退 CPU 版并在 `/health` 中 `vision_gpu:false, vision_build:"cpu"`）；`apus_fast.py` 仍需显式加 `--vision-gpu` 与 `--exe`。
 - 只加速视觉塔：`mmproj` 塔（899 MB F16）常驻显存；解码器始终钉在 CPU（`params.devices` 仅 CPU + `n_gpu_layers=0` + `op_offload=false`），Vulkan 构建跑文本题与 CPU 构建输出逐位一致（smoke depth 1 概率 0.98196363 / 0.01803637；quick depth 3 的 8 行 JSON 输出逐字节一致、8/8），仅进程启动多约 0.5 s。
 - 收益（depth 1，12 线程，热态）：视觉塔 encode v01 2.47 → 0.36 s、v02 3.12 → 1.01 s；整题 10.4 → 8.2 s（v01，−21%）、15.1 → 13.9 s（v02，−8%）；512 档 6.0 → 5.5 s / 15.5 → 14.1 s。首轮请求因懒加载塔（0.8–3.8 s）与冷页，耗时与 CPU 相近（21.5 / 17.6 s）；最首次运行时（Vulkan shader 管线尚未缓存）首个视觉请求最慢观测到 op5 29.5 s，之后进程首请求稳定在 19–21 s（推测与运行时 shader 编译/驱动缓存有关，未单独隔离）。
-- 代价与限制：视觉塔输出与 CPU 塔不逐位一致（选择一致：v01→A、v02→B；T1 概率差 0.001–0.014，官方仅 2 道视觉例题）；显存占用约 0.9 GB + 计算缓冲，CPU 侧少占约 0.9 GB 页缓存；需要 Vulkan SDK 且 exe 更大。默认构建仍是纯 CPU 版。
+- 代价与限制：视觉塔输出与 CPU 塔不逐位一致（选择一致：v01→A、v02→B；T1 概率差 0.001–0.014，官方仅 2 道视觉例题）；显存占用约 0.9 GB + 计算缓冲，CPU 侧少占约 0.9 GB 页缓存；需要 Vulkan SDK 且 exe 更大。默认构建仍是纯 CPU 版（`build.ps1` 不加 `-Vulkan` 时 daemon 自动回退 CPU 视觉塔）。
 
 
 ## 8. 多步会话：前缀状态快照（已实现）
