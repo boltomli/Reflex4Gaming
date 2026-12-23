@@ -23,3 +23,10 @@ __pycache__/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local model snapshot and runtime environment
+/APUS-Reflex4-MLX-4bit/
+/.apus-env/
+
+# macOS AppleDouble metadata on exFAT volumes
+._*
